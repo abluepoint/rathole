@@ -138,3 +138,18 @@ To find out which pattern to use, refer to:
 - [8. Protocol names and modifiers](https://noiseprotocol.org/noise.html#protocol-names-and-modifiers)
 
 Note that PSKs are not supported currently. Free to open an issue if you need it.
+
+## WebSocket
+
+WebSocket 传输支持可选的 `path` 配置，客户端与服务端必须填写相同的大小写敏感绝对路径。未填写时默认使用 `/`，因此旧配置无需迁移。query 不参与服务端路径匹配，配置值本身不能包含重复 `/`、`?` 或 `#`。
+
+```toml
+[client.transport]
+type = "websocket"
+
+[client.transport.websocket]
+tls = true
+path = "/_tunnel/ws"
+```
+
+WebSocket path 只用于路由，不是认证凭据；连接仍由 rathole 的服务 token 认证。需要在现有网站域名下通过 Nginx 提供 WSS 时，参见[同域名 Nginx WSS 部署指南](websocket-nginx-wss.zh-CN.md)。

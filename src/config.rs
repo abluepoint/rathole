@@ -141,6 +141,12 @@ pub struct NoiseConfig {
 #[serde(deny_unknown_fields)]
 pub struct WebsocketConfig {
     pub tls: bool,
+    #[serde(default = "default_websocket_path")]
+    pub path: String,
+}
+
+fn default_websocket_path() -> String {
+    String::from("/")
 }
 
 fn default_nodelay() -> bool {
@@ -322,7 +328,25 @@ impl Config {
                 // The check is done in transport
                 Ok(())
             }
-            TransportType::Websocket => Ok(()),
+            TransportType::Websocket => {
+                if let Some(websocket) = config.websocket.as_ref() {
+                    if !websocket.path.starts_with('/') {
+                        bail!("WebSocket path must start with `/`");
+                    }
+                    if websocket.path.contains("//") {
+                        bail!("WebSocket path must not contain repeated `/`");
+                    }
+                    if websocket.path.contains('?') || websocket.path.contains('#') {
+                        bail!("WebSocket path must not contain `?` or `#`");
+                    }
+                    let url = Url::parse(&format!("ws://localhost{}", websocket.path))
+                        .map_err(|_| anyhow!("WebSocket path must be a valid URL path"))?;
+                    if url.path() != websocket.path {
+                        bail!("WebSocket path must be a valid URL path");
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -392,6 +416,79 @@ mod tests {
             assert!(Config::from_str(&s).is_err());
         }
         Ok(())
+    }
+
+    fn websocket_server_config(path: Option<&str>) -> String {
+        let path = path
+            .map(|value| format!("path = {:?}", value))
+            .unwrap_or_default();
+        format!(
+            r#"
+[server]
+bind_addr = "127.0.0.1:2333"
+default_token = "token"
+
+[server.transport]
+type = "websocket"
+
+[server.transport.websocket]
+tls = false
+{path}
+
+[server.services.test]
+bind_addr = "127.0.0.1:2334"
+"#
+        )
+    }
+
+    #[test]
+    fn test_defaults_websocket_path_to_root() {
+        let config = Config::from_str(&websocket_server_config(None)).unwrap();
+        let websocket = config.server.unwrap().transport.websocket.unwrap();
+
+        assert_eq!(websocket.path, "/");
+    }
+
+    #[test]
+    fn test_accepts_custom_websocket_path() {
+        let config = Config::from_str(&websocket_server_config(Some("/_tunnel/ws"))).unwrap();
+        let websocket = config.server.unwrap().transport.websocket.unwrap();
+
+        assert_eq!(websocket.path, "/_tunnel/ws");
+    }
+
+    #[test]
+    fn test_rejects_relative_websocket_path() {
+        let error = Config::from_str(&websocket_server_config(Some("tunnel")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WebSocket path must start with `/`"));
+    }
+
+    #[test]
+    fn test_rejects_websocket_path_with_query_or_fragment() {
+        for path in ["/tunnel?token=value", "/tunnel#fragment"] {
+            let error = Config::from_str(&websocket_server_config(Some(path)))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("WebSocket path must not contain `?` or `#`"));
+        }
+    }
+
+    #[test]
+    fn test_rejects_websocket_path_with_repeated_slashes() {
+        let error = Config::from_str(&websocket_server_config(Some("//tunnel")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WebSocket path must not contain repeated `/`"));
+    }
+
+    #[test]
+    fn test_rejects_websocket_path_that_changes_when_used_in_url() {
+        let error = Config::from_str(&websocket_server_config(Some("/invalid path")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WebSocket path must be a valid URL path"));
     }
 
     #[test]

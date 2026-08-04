@@ -111,7 +111,7 @@ heartbeat_timeout = 40 # Optional. Set to 0 to disable the application-layer hea
 retry_interval = 1 # Optional. The interval between retry to connect to the server. Default: 1 second
 
 [client.transport] # The whole block is optional. Specify which transport to use
-type = "tcp" # Optional. Possible values: ["tcp", "tls", "noise"]. Default: "tcp"
+type = "tcp" # Optional. Possible values: ["tcp", "tls", "noise", "websocket"]. Default: "tcp"
 
 [client.transport.tcp] # Optional. Also affects `noise` and `tls`
 proxy = "socks5://user:passwd@127.0.0.1:1080" # Optional. The proxy used to connect to the server. `http` and `socks5` is supported.
@@ -130,6 +130,7 @@ remote_public_key = "key_encoded_in_base64" # Optional
 
 [client.transport.websocket] # Necessary if `type` is "websocket"
 tls = true # If `true` then it will use settings in `client.transport.tls`
+path = "/" # Optional. Exact WebSocket request path. Default: "/"
 
 [client.services.service1] # A service that needs forwarding. The name `service1` can change arbitrarily, as long as identical to the name in the server's configuration
 type = "tcp" # Optional. The protocol that needs forwarding. Possible values: ["tcp", "udp"]. Default: "tcp"
@@ -165,6 +166,7 @@ remote_public_key = "key_encoded_in_base64"
 
 [server.transport.websocket] # Necessary if `type` is "websocket"
 tls = true # If `true` then it will use settings in `server.transport.tls`
+path = "/" # Optional. Exact WebSocket request path. Default: "/"
 
 [server.services.service1] # The service name must be identical to the client side
 type = "tcp" # Optional. Same as the client `[client.services.X.type]
@@ -175,6 +177,8 @@ nodelay = true # Optional. Same as the client
 [server.services.service2]
 bind_addr = "0.0.0.1:8082"
 ```
+
+需要让 rathole 与现有 HTTPS 网站共用域名时，可参考[同域名 Nginx WSS 部署指南](./docs/websocket-nginx-wss.zh-CN.md)。
 
 ### Logging
 
