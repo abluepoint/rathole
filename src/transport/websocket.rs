@@ -20,7 +20,14 @@ use super::tls::get_tcpstream;
 use super::tls::TlsStream;
 
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
-use tokio_tungstenite::{accept_async_with_config, client_async_with_config, WebSocketStream};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config, client_async_with_config,
+    tungstenite::{
+        handshake::server::{Request, Response},
+        http::StatusCode,
+    },
+    WebSocketStream,
+};
 use tokio_util::io::StreamReader;
 use url::Url;
 
@@ -180,6 +187,7 @@ enum SubTransport {
 pub struct WebsocketTransport {
     sub: SubTransport,
     conf: WebSocketConfig,
+    path: String,
 }
 
 #[async_trait]
@@ -202,7 +210,11 @@ impl Transport for WebsocketTransport {
             true => SubTransport::Secure(TlsTransport::new(config)?),
             false => SubTransport::Insecure(TcpTransport::new(config)?),
         };
-        Ok(WebsocketTransport { sub, conf })
+        Ok(WebsocketTransport {
+            sub,
+            conf,
+            path: wsconfig.path.clone(),
+        })
     }
 
     fn hint(conn: &Self::Stream, opt: SocketOpts) {
@@ -229,7 +241,18 @@ impl Transport for WebsocketTransport {
             SubTransport::Insecure(t) => TransportStream::Insecure(t.handshake(conn).await?),
             SubTransport::Secure(t) => TransportStream::Secure(t.handshake(conn).await?),
         };
-        let wsstream = accept_async_with_config(tsream, Some(self.conf)).await?;
+        let expected_path = self.path.clone();
+        let callback = move |request: &Request, response: Response| {
+            if request.uri().path() == expected_path {
+                Ok(response)
+            } else {
+                Err(Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(None)
+                    .expect("valid HTTP 404 response"))
+            }
+        };
+        let wsstream = accept_hdr_async_with_config(tsream, callback, Some(self.conf)).await?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
         };
@@ -237,18 +260,138 @@ impl Transport for WebsocketTransport {
     }
 
     async fn connect(&self, addr: &AddrMaybeCached) -> anyhow::Result<Self::Stream> {
-        let u = format!("ws://{}", &addr.addr.as_str());
-        let url = Url::parse(&u).unwrap();
+        let u = format!("ws://{}{}", &addr.addr.as_str(), self.path);
+        let url = Url::parse(&u)?;
         let tstream = match &self.sub {
             SubTransport::Insecure(t) => TransportStream::Insecure(t.connect(addr).await?),
             SubTransport::Secure(t) => TransportStream::Secure(t.connect(addr).await?),
         };
-        let (wsstream, _) = client_async_with_config(url, tstream, Some(self.conf))
-            .await
-            .expect("failed to connect");
+        let (wsstream, _) = client_async_with_config(url, tstream, Some(self.conf)).await?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
         };
         Ok(tun)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::{
+        accept_hdr_async, connect_async,
+        tungstenite::{
+            handshake::server::{Request, Response},
+            Error as TungsteniteError,
+        },
+    };
+
+    fn websocket_transport_config(path: &str) -> TransportConfig {
+        toml::from_str(&format!(
+            r#"
+type = "websocket"
+
+[websocket]
+tls = false
+path = "{}"
+"#,
+            path
+        ))
+        .unwrap()
+    }
+
+    async fn spawn_websocket_server(
+        path: &str,
+    ) -> anyhow::Result<(
+        SocketAddr,
+        tokio::task::JoinHandle<anyhow::Result<WebsocketTunnel>>,
+    )> {
+        let transport = WebsocketTransport::new(&websocket_transport_config(path))?;
+        let listener = transport.bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = transport.accept(&listener).await?;
+            transport.handshake(stream).await
+        });
+        Ok((addr, server))
+    }
+
+    #[tokio::test]
+    async fn client_uses_configured_websocket_path() -> anyhow::Result<()> {
+        let config = websocket_transport_config("/_rathole-test/ws");
+        let transport = WebsocketTransport::new(&config)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (path_tx, path_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let callback = move |request: &Request, response: Response| {
+                path_tx.send(request.uri().path().to_string()).unwrap();
+                Ok(response)
+            };
+            let websocket = accept_hdr_async(stream, callback).await.unwrap();
+            let _ = done_rx.await;
+            drop(websocket);
+        });
+
+        let addr = AddrMaybeCached::new(&addr.to_string());
+        let client = transport.connect(&addr).await?;
+        let observed_path = path_rx.await?;
+        done_tx.send(()).unwrap();
+        drop(client);
+        server.await?;
+
+        assert_eq!(observed_path, "/_rathole-test/ws");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_matches_only_configured_uri_path() -> anyhow::Result<()> {
+        let (addr, server) = spawn_websocket_server("/tunnel").await?;
+        let (client, _) = connect_async(format!("ws://{}/tunnel?trace=1", addr)).await?;
+        drop(client);
+        drop(server.await??);
+
+        for requested_path in ["/Tunnel", "/tunnel/nested", "/wrong?path=/tunnel"] {
+            let (addr, server) = spawn_websocket_server("/tunnel").await?;
+            let result = connect_async(format!("ws://{}{}", addr, requested_path)).await;
+            match result {
+                Ok(_) => panic!("expected HTTP 404 for {requested_path}"),
+                Err(TungsteniteError::Http(response)) => {
+                    assert_eq!(response.status().as_u16(), 404);
+                    assert!(response
+                        .body()
+                        .as_ref()
+                        .map(|body| body.is_empty())
+                        .unwrap_or(true));
+                }
+                Err(other) => panic!("expected HTTP 404, got {other}"),
+            }
+            assert!(server.await?.is_err());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_returns_error_when_server_rejects_path() -> anyhow::Result<()> {
+        let (addr, server) = spawn_websocket_server("/tunnel").await?;
+        let transport = WebsocketTransport::new(&websocket_transport_config("/wrong"))?;
+        let addr = AddrMaybeCached::new(&addr.to_string());
+
+        let client = tokio::spawn(async move { transport.connect(&addr).await });
+        let client_result = client.await;
+
+        assert!(server.await?.is_err());
+        match client_result {
+            Ok(result) => assert!(result.is_err()),
+            Err(error) => {
+                panic!("WebSocket client panicked instead of returning an error: {error}")
+            }
+        }
+
+        Ok(())
     }
 }
