@@ -32,6 +32,8 @@ rathole 客户端
 
 客户端到 Nginx 的 `[client.transport.websocket].tls` 必须为 `true`。Nginx 已经终止 TLS，因此服务端回环连接的 `[server.transport.websocket].tls` 使用 `false`。
 
+如果 TLS 会在受管代理处终止，而仍需让代理无法读取 rathole 的 token、Hello/Auth 和转发内容，请在两端把 transport 类型改为 `websocket-noise`，并按 [`websocket-noise` 中文部署指南](./websocket-noise.zh-CN.md)配置独立状态目录。Nginx 的同域名、任意公网端口和精确 path 拓扑保持不变。
+
 ## 部署步骤
 
 1. 把示例域名、端口、路径、证书路径、服务 token 和实际业务地址替换为部署值。
