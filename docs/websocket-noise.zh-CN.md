@@ -110,4 +110,5 @@ docker run --rm \
 - token 错误时不会提交服务端登记或客户端 pin。
 - pin 不匹配、客户端未登记、状态损坏、权限不安全、消息被篡改/截断或握手超时都会关闭连接，不会降级为普通 WebSocket。
 - 外层代理能看到 WebSocket Binary 消息及其长度和时序，但不能从消息体直接读取 token、Hello/Auth 或转发内容。
+- `websocket-noise` 将单个 WebSocket Binary 消息/帧限制为 4 KiB，并自动分片更大的加密记录；这不会改变应用看到的连续字节流，也不会影响原有 `websocket` transport 的限制。
 - Nginx 404、502、证书错误和空闲超时的排查方式见[同域名 WSS 指南](./websocket-nginx-wss.zh-CN.md)。

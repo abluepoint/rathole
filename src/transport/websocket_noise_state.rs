@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,13 +21,13 @@ const LOCK_FILE: &str = ".websocket-noise.lock";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Identity {
-    pub private_key: Vec<u8>,
-    pub public_key: Vec<u8>,
+    pub private_key: [u8; 32],
+    pub public_key: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerPin {
-    pub public_key: Vec<u8>,
+    pub public_key: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,8 +193,14 @@ impl StateStore {
         let params = "Noise_XX_25519_ChaChaPoly_BLAKE2s".parse()?;
         let pair = Builder::new(params).generate_keypair()?;
         let identity = Identity {
-            private_key: pair.private,
-            public_key: pair.public,
+            private_key: pair
+                .private
+                .try_into()
+                .map_err(|_| anyhow!("generated invalid X25519 private key length"))?,
+            public_key: pair
+                .public
+                .try_into()
+                .map_err(|_| anyhow!("generated invalid X25519 public key length"))?,
         };
         self.write_toml(
             path,
@@ -213,6 +220,9 @@ impl StateStore {
         let private_key = Self::decode_key(&file.private_key)?;
         let public_key = Self::decode_key(&file.public_key)?;
         Self::validate_fingerprint(&public_key, &file.fingerprint)?;
+        if MontgomeryPoint::mul_base_clamped(private_key).to_bytes() != public_key {
+            bail!("state identity private and public keys are inconsistent");
+        }
         Ok(Identity {
             private_key,
             public_key,
@@ -259,12 +269,10 @@ impl StateStore {
         Self::validate_file(path)
     }
 
-    fn decode_key(value: &str) -> Result<Vec<u8>> {
+    fn decode_key(value: &str) -> Result<[u8; 32]> {
         let key = base64::decode(value).with_context(|| "invalid base64 key in state")?;
-        if key.len() != 32 {
-            bail!("invalid X25519 key length in state");
-        }
-        Ok(key)
+        key.try_into()
+            .map_err(|_| anyhow!("invalid X25519 key length in state"))
     }
 
     fn fingerprint(public_key: &[u8]) -> String {
@@ -430,6 +438,28 @@ mod tests {
         fs::remove_file(dir.join(SERVER_CLIENTS_FILE)).unwrap();
         let store = StateStore::open(&dir).unwrap();
         assert!(store.load_or_create_server_identity().is_err());
+
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identity_with_mismatched_private_and_public_keys_fails_closed() {
+        let dir = temp_state_dir("mismatched-identity");
+        let store = StateStore::open(&dir).unwrap();
+        store.load_or_create_client_identity().unwrap();
+        drop(store);
+
+        let path = dir.join(CLIENT_IDENTITY_FILE);
+        let mut identity: IdentityFile =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mismatched_public_key = [0x5au8; 32];
+        identity.public_key = base64::encode(mismatched_public_key);
+        identity.fingerprint = StateStore::fingerprint(&mismatched_public_key);
+        fs::write(&path, toml::to_string_pretty(&identity).unwrap()).unwrap();
+
+        let store = StateStore::open(&dir).unwrap();
+        assert!(store.load_or_create_client_identity().is_err());
 
         drop(store);
         fs::remove_dir_all(dir).unwrap();

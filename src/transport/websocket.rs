@@ -125,6 +125,7 @@ impl Stream for StreamWrapper {
 #[derive(Debug)]
 pub struct WebsocketTunnel {
     inner: StreamReader<StreamWrapper, Bytes>,
+    write_message_limit: Option<usize>,
 }
 
 impl AsyncRead for WebsocketTunnel {
@@ -153,13 +154,20 @@ impl AsyncWrite for WebsocketTunnel {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        let sw = self.get_mut().inner.get_mut();
+        let this = self.get_mut();
+        let write_len = this
+            .write_message_limit
+            .map_or(buf.len(), |limit| buf.len().min(limit));
+        if write_len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let sw = this.inner.get_mut();
         ready!(Pin::new(&mut sw.inner)
             .poll_ready(cx)
             .map_err(|err| Error::new(ErrorKind::Other, err)))?;
 
-        match Pin::new(&mut sw.inner).start_send(Message::Binary(buf.to_vec())) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
+        match Pin::new(&mut sw.inner).start_send(Message::Binary(buf[..write_len].to_vec())) {
+            Ok(()) => Poll::Ready(Ok(write_len)),
             Err(e) => Poll::Ready(Err(Error::new(ErrorKind::Other, e))),
         }
     }
@@ -188,6 +196,42 @@ pub struct WebsocketTransport {
     sub: SubTransport,
     conf: WebSocketConfig,
     path: String,
+    write_message_limit: Option<usize>,
+}
+
+impl WebsocketTransport {
+    pub(crate) fn with_message_limit(
+        config: &TransportConfig,
+        message_limit: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let wsconfig = config
+            .websocket
+            .as_ref()
+            .ok_or_else(|| anyhow!("Missing websocket config"))?;
+
+        let mut conf = WebSocketConfig {
+            write_buffer_size: 0,
+            ..WebSocketConfig::default()
+        };
+        if let Some(limit) = message_limit {
+            conf.max_message_size = Some(limit);
+            conf.max_frame_size = Some(limit);
+        }
+        let sub = match wsconfig.tls {
+            true => SubTransport::Secure(TlsTransport::new(config)?),
+            false => SubTransport::Insecure(TcpTransport::new(config)?),
+        };
+        Ok(Self {
+            sub,
+            conf,
+            path: wsconfig.path.clone(),
+            write_message_limit: message_limit,
+        })
+    }
+
+    pub(crate) fn hint_underlying(conn: &WebsocketTunnel, opt: SocketOpts) {
+        opt.apply(conn.inner.get_ref().inner.get_ref().get_tcpstream())
+    }
 }
 
 #[async_trait]
@@ -197,28 +241,11 @@ impl Transport for WebsocketTransport {
     type Stream = WebsocketTunnel;
 
     fn new(config: &TransportConfig) -> anyhow::Result<Self> {
-        let wsconfig = config
-            .websocket
-            .as_ref()
-            .ok_or_else(|| anyhow!("Missing websocket config"))?;
-
-        let conf = WebSocketConfig {
-            write_buffer_size: 0,
-            ..WebSocketConfig::default()
-        };
-        let sub = match wsconfig.tls {
-            true => SubTransport::Secure(TlsTransport::new(config)?),
-            false => SubTransport::Insecure(TcpTransport::new(config)?),
-        };
-        Ok(WebsocketTransport {
-            sub,
-            conf,
-            path: wsconfig.path.clone(),
-        })
+        Self::with_message_limit(config, None)
     }
 
     fn hint(conn: &Self::Stream, opt: SocketOpts) {
-        opt.apply(conn.inner.get_ref().inner.get_ref().get_tcpstream())
+        Self::hint_underlying(conn, opt)
     }
 
     async fn bind<A: ToSocketAddrs + Send + Sync>(
@@ -255,6 +282,7 @@ impl Transport for WebsocketTransport {
         let wsstream = accept_hdr_async_with_config(tsream, callback, Some(self.conf)).await?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
+            write_message_limit: self.write_message_limit,
         };
         Ok(tun)
     }
@@ -269,6 +297,7 @@ impl Transport for WebsocketTransport {
         let (wsstream, _) = client_async_with_config(url, tstream, Some(self.conf)).await?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
+            write_message_limit: self.write_message_limit,
         };
         Ok(tun)
     }

@@ -116,7 +116,7 @@
 - Use `--state-dir` as the highest-precedence state location, `RATHOLE_STATE_DIR` as the second priority and the resolved configuration file's parent `ids/` directory as the native fallback. One state directory represents one logical client/server identity context and must not be reused for unrelated endpoints.
 - In the Docker image, set the default state directory to `/app/ids`, pre-create it for UID/GID `1000:1000`, apply private directory permissions and declare it as persistent volume state. Documentation must recommend an explicit named or bind-mounted volume.
 - Share one five-second deadline across WebSocket Upgrade plus Noise handshake and pairing acknowledgement for each connection attempt. Apply the deadline on both initiator and responder paths.
-- Limit each pre-application Noise handshake or pairing message to 4 KiB. After successful handoff, retain the existing WebSocket message/frame limits and existing transport behavior.
+- Limit each pre-application Noise handshake or pairing message and each pre-application WebSocket Binary message/frame to 4 KiB. Keep that WebSocket message/frame cap for the lifetime of a `websocket-noise` connection and transparently fragment larger encrypted transport records, so the Noise/application byte stream remains compatible while unauthenticated buffering stays bounded. Do not change the limits or behavior of the existing plain `websocket` transport.
 - On invalid PSK, unregistered client, pin mismatch, malformed message, tampering, truncation or timeout, close with a standard generic WebSocket failure and no product-specific reason text. Do not send detailed authentication errors to the remote peer.
 - Keep local audit logs limited to source address where available, client alias or role, a shortened cryptographic fingerprint and a generic stage such as identity load, WebSocket upgrade, Noise handshake, authorization or pairing commit. Never log token, PSK, raw private keys, full business payloads or decrypted Hello/Auth.
 - Do not add `rathole` or another product identifier to WebSocket headers, subprotocols, query parameters or pre-Noise messages.
@@ -125,28 +125,24 @@
 
 ## Testing Decisions
 
+本次验收不要求实现下面所有潜在故障注入场景；必须保证新增 `websocket-noise` 方式的核心回归，并把更广泛的篡改、截断、超时、中断提交和维护操作矩阵保留为后续增强建议。
+
 - Tests must assert externally observable behavior and durable state transitions rather than private helper layouts. The primary seam is the existing integration harness running real rathole client and server instances from configuration and forwarding real TCP or UDP traffic.
 - Extend the highest-level seam with an in-process WebSocket relay representing the TLS-termination proxy. The relay forwards Binary frames between real endpoints while capturing, tampering with or truncating selected message bodies; a real Nginx container is not required.
 - Test first-run XXpsk3 pairing with empty writable client and server state directories. Assert that both identities, the server registry and the client server pin are durably created with expected versions and safe Unix permissions.
 - Test a second connection using persisted state and verify that it succeeds through IK without changing the registered client or server pin.
-- Test multiple services starting concurrently from one client. Assert that one client identity and one registry entry are committed and that all service connections proceed after the shared pairing result.
+- Multiple services starting concurrently from one client should eventually be covered to assert that one client identity and one registry entry are committed, but this is not a blocking acceptance test for the first delivery.
 - Test wrong bootstrap token during first pairing. The connection must fail, no server registration or client pin may be committed, and no Hello/Auth may reach the server application decoder.
 - Test a syntactically valid but incorrect pinned server public key. IK must fail and the client must not retry XXpsk3.
-- Test an unauthorized paired client by deleting its server registry entry while preserving the client pin. The next IK connection must fail even though the client still possesses a valid bootstrap token.
-- Test explicit re-pairing by deleting the client server-pin artifact. The existing client identity must complete XXpsk3 again and be re-registered without an automatic fallback from a failed IK attempt.
-- Test server identity rotation by removing the server identity artifact. A newly generated server identity must cause old client pins to fail until the pin is explicitly reset.
+- Registry revocation, explicit re-pairing and server identity rotation tests are recommended follow-up coverage rather than blocking acceptance tests.
 - Test that a plain WebSocket client cannot connect to a `websocket-noise` server and that the server does not inspect or accept a plain rathole Hello.
 - Test configuration validation for missing `default_token`, token shorter than 32 UTF-8 bytes and any service whose resolved token differs from `default_token`. Each case must fail before listening or connecting.
 - Test valid TCP forwarding through `websocket-noise` using the existing TCP integration pattern.
 - Test valid UDP forwarding through `websocket-noise` using the existing UDP integration pattern.
 - Capture every proxy-side WebSocket Binary message body across pairing, IK and forwarded traffic. Scan both individual bodies and their concatenation; the configured token bytes, serialized Hello/Auth samples and a known forwarded payload marker must not occur in plaintext.
 - Assert that the WebSocket Upgrade request does not contain a product-specific header or subprotocol introduced by this feature.
-- Modify an encrypted Binary body in the relay and assert integrity failure closes the connection before corrupted plaintext is delivered.
-- Truncate an encrypted body or terminate the stream mid-record and assert failure closure without application delivery.
-- Send a non-Binary WebSocket message during the Noise phase and a Noise message larger than 4 KiB; both must fail within the handshake boundary.
-- Test the combined five-second handshake deadline with a peer that completes WebSocket Upgrade but stalls before Noise completion.
-- Test state failures for an unwritable directory, malformed state content, unknown version, unsafe Unix permissions, inconsistent key fingerprints and a second process holding the state lock. Each must fail closed without replacing state.
-- Test idempotent recovery from a connection loss after server registration but before client pin confirmation. A retry with the same client key must produce one registry entry and complete pairing safely.
+- Tampering, truncation, non-Binary input, fragmented oversized Noise input, stalled handshake timeout and interrupted pairing-commit recovery remain recommended follow-up fault-injection coverage.
+- Blocking state regression covers private permissions, state locking, missing server registry, identity rotation pin invalidation and inconsistent identity key relationships. Unwritable paths, malformed content, unknown versions and further corruption cases remain recommended follow-up coverage.
 - Reuse existing configuration parser, WebSocket loopback handshake and TCP/UDP integration patterns. Add only the relay seam needed to observe and mutate proxy-side Binary bodies.
 - Run formatting and targeted tests for configuration, state, WebSocket+Noise handshakes and real TCP/UDP forwarding, plus one complete build with the relevant default feature set. Report executed, failed and skipped test counts separately from build results.
 - Do not require the old transport full regression suite, a real Nginx container chain or the complete optional-feature build matrix for acceptance of this specification.

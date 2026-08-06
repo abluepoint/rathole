@@ -178,6 +178,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for HandshakeGuard<T> {
 type GuardedWebsocket = HandshakeGuard<PrefixedStream<WebsocketTunnel>>;
 pub type WebsocketNoiseStream = NoiseStream<GuardedWebsocket>;
 
+impl HandshakeGuard<PrefixedStream<WebsocketTunnel>> {
+    fn websocket(&self) -> &WebsocketTunnel {
+        self.get_inner().get_inner()
+    }
+}
+
 pub struct WebsocketNoiseTransport {
     websocket: WebsocketTransport,
     role: TransportRole,
@@ -332,7 +338,10 @@ impl Transport for WebsocketNoiseTransport {
             TransportRole::Server => state.load_or_create_server_identity()?,
         };
         Ok(Self {
-            websocket: WebsocketTransport::new(config)?,
+            websocket: WebsocketTransport::with_message_limit(
+                config,
+                Some(MAX_PRE_APPLICATION_MESSAGE_LEN),
+            )?,
             role: runtime.role,
             state,
             identity,
@@ -342,7 +351,7 @@ impl Transport for WebsocketNoiseTransport {
     }
 
     fn hint(conn: &Self::Stream, opts: SocketOpts) {
-        WebsocketTransport::hint(conn.get_inner().get_inner().get_inner(), opts)
+        WebsocketTransport::hint_underlying(conn.get_inner().websocket(), opts)
     }
 
     async fn bind<T: ToSocketAddrs + Send + Sync>(&self, addr: T) -> Result<Self::Acceptor> {

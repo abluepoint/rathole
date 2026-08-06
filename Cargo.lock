@@ -1612,6 +1612,7 @@ dependencies = [
  "bytes",
  "clap",
  "console-subscriber",
+ "curve25519-dalek",
  "fdlimit",
  "fs2",
  "futures-core",
