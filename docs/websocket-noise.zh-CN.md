@@ -93,16 +93,19 @@ local_addr = "127.0.0.1:22"
 
 ## Docker
 
-镜像默认设置 `RATHOLE_STATE_DIR=/app/ids`，以 UID/GID `1000:1000` 运行，并声明 `/app/ids` 为持久卷。生产部署应显式挂载命名卷或 bind mount：
+镜像默认设置 `RATHOLE_STATE_DIR=/app/ids`，以 UID/GID `1000:1000` 运行，并声明 `/app/ids` 为持久卷。Nginx 在宿主机、rathole 在容器内时，容器专用 `server.toml` 应使用 `bind_addr = "0.0.0.0:42080"`，再仅向宿主机回环地址发布该端口。生产部署应显式挂载命名卷或 bind mount：
 
 ```bash
 docker run --rm \
+  -p 127.0.0.1:42080:42080 \
   -v "$PWD/server.toml:/app/server.toml:ro" \
   -v rathole-server-ids:/app/ids \
   rathole:local --server /app/server.toml
 ```
 
 客户端应使用独立卷，例如 `rathole-client-ids`。不要把客户端和服务端指向同一个卷。
+
+服务端和客户端的完整 Docker Compose 示例、容器网络说明、权限准备、启动验证及 502 排障见 [`websocket-noise` Docker Compose 部署指南](./websocket-noise-docker-compose.zh-CN.md)。服务端运行在容器内时，应在容器内监听 `0.0.0.0`，再通过 Docker 仅向宿主机回环地址发布 Nginx 后端端口；不要把容器内的 `127.0.0.1` 误当作宿主机回环地址。
 
 ## 验证与排障
 

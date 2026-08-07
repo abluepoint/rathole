@@ -1,0 +1,13 @@
+[server]
+bind_addr = "0.0.0.0:12333"
+default_token = "REPLACE_ME"
+
+[server.transport]
+type = "websocket-noise"
+
+[server.transport.websocket]
+tls = false
+path = "/_tunnel/ws"
+
+[server.services.orca]
+bind_addr = "0.0.0.0:6768"
