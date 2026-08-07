@@ -107,6 +107,7 @@ proxy_pass http://rathole-server:12333;
 ```bash
 mkdir -p rathole-client
 cd rathole-client
+mkdir -p ids
 ```
 
 将示例中的 `compose.yml` 和 `client.toml` 复制到该目录，然后完成以下替换：
@@ -117,12 +118,32 @@ cd rathole-client
 4. 将 WebSocket path 改为与服务端、Nginx 完全一致的值。
 5. 将 `127.0.0.1:6767` 改为客户端机器上的实际本地服务地址。
 
-在 Linux 上设置配置文件权限：
+客户端示例将状态直接保存到当前部署目录的 `./ids`，便于备份、迁移和检查，不使用 Docker 命名卷。在 Linux 上设置配置文件和状态目录权限：
 
 ```bash
 sudo chown 1000:1000 client.toml
 sudo chmod 600 client.toml
+sudo chown -R 1000:1000 ids
+sudo chmod 700 ids
+sudo find ids -type f -exec chmod 600 {} \;
 ```
+
+如果 `ids` 中已经存在状态文件，还应确保文件权限为 `0600`。容器启动前可检查：
+
+```bash
+stat -c '%a %u:%g %n' ids
+```
+
+期望输出中的模式和所有者为 `700 1000:1000`。Docker Desktop 的 bind mount 所有者映射可能与 Linux 不同；可以使用一次性辅助容器调整本地目录，该方式已在 Docker Desktop 上验证：
+
+```bash
+docker run --rm \
+  -v "$PWD/ids:/ids" \
+  alpine:3.20 sh -c \
+  'chown -R 1000:1000 /ids && chmod 0700 /ids && find /ids -type f -exec chmod 0600 {} \;'
+```
+
+若客户端日志停止在配置监听阶段且没有建立连接，应从辅助 Linux 容器内再次检查 `/app/ids` 的模式与 UID/GID。
 
 ### 启动与验证
 
@@ -133,7 +154,7 @@ docker compose ps
 docker compose logs --tail 100 rathole-client
 ```
 
-首次成功配对后，服务端卷中会生成 `server-identity.toml` 和 `server-clients.toml`，客户端卷中会生成 `client-identity.toml` 和 `client-server-pin.toml`。
+首次成功配对后，服务端卷中会生成 `server-identity.toml` 和 `server-clients.toml`，客户端本地 `./ids` 目录中会生成 `client-identity.toml` 和 `client-server-pin.toml`。
 
 从能够访问服务端业务端口的机器验证真实转发：
 
@@ -163,25 +184,26 @@ local_addr = "host.docker.internal:6767"
 
 ## 状态卷与日常操作
 
-服务端和客户端必须使用不同的状态卷：
+服务端和客户端必须使用不同的状态存储：
 
 - 服务端：`rathole-server-ids`
-- 客户端：`rathole-client-ids`
+- 客户端：Compose 文件所在目录的 `./ids`
 
-普通停止不会删除状态卷：
+普通停止不会删除服务端命名卷或客户端本地状态目录：
 
 ```bash
 docker compose down
 ```
 
-不要执行 `docker compose down -v`，否则会删除 identity、客户端 registry 或服务端 pin，导致现有配对关系失效。升级或迁移前应停止容器并完整备份相应命名卷。
+服务端不要执行 `docker compose down -v`，否则会删除 identity 和客户端 registry，导致现有配对关系失效。客户端本地 `./ids` 不会被 `docker compose down` 删除，但升级、迁移或人工维护前仍应停止容器并完整备份该目录。
 
-查看实际卷名：
+查看实际状态存储：
 
 ```bash
 docker volume ls
 docker inspect rathole-server
 docker inspect rathole-client
+ls -la ./ids
 ```
 
 ## 常见故障

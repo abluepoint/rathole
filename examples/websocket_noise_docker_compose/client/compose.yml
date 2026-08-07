@@ -13,7 +13,7 @@ services:
     network_mode: host
     volumes:
       - ./client.toml:/app/client.toml:ro
-      - rathole-client-ids:/app/ids
+      - ./ids:/app/ids
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -21,6 +21,3 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-
-volumes:
-  rathole-client-ids:

@@ -103,7 +103,7 @@ docker run --rm \
   rathole:local --server /app/server.toml
 ```
 
-客户端应使用独立卷，例如 `rathole-client-ids`。不要把客户端和服务端指向同一个卷。
+客户端应使用独立状态目录；配套 Compose 示例默认挂载部署目录下的 `./ids`。不要把客户端和服务端指向同一个状态目录。
 
 服务端和客户端的完整 Docker Compose 示例、容器网络说明、权限准备、启动验证及 502 排障见 [`websocket-noise` Docker Compose 部署指南](./websocket-noise-docker-compose.zh-CN.md)。服务端运行在容器内时，应在容器内监听 `0.0.0.0`，再通过 Docker 仅向宿主机回环地址发布 Nginx 后端端口；不要把容器内的 `127.0.0.1` 误当作宿主机回环地址。
 
