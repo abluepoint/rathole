@@ -6,7 +6,7 @@ use std::task::{ready, Context, Poll};
 
 use super::{AddrMaybeCached, SocketOpts, TcpTransport, TlsTransport, Transport};
 use crate::config::TransportConfig;
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_core::stream::Stream;
@@ -252,7 +252,9 @@ impl Transport for WebsocketTransport {
                     .expect("valid HTTP 404 response"))
             }
         };
-        let wsstream = accept_hdr_async_with_config(tsream, callback, Some(self.conf)).await?;
+        let wsstream = accept_hdr_async_with_config(tsream, callback, Some(self.conf))
+            .await
+            .with_context(|| format!("WebSocket upgrade failed (expected path {})", self.path))?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
         };
@@ -266,7 +268,9 @@ impl Transport for WebsocketTransport {
             SubTransport::Insecure(t) => TransportStream::Insecure(t.connect(addr).await?),
             SubTransport::Secure(t) => TransportStream::Secure(t.connect(addr).await?),
         };
-        let (wsstream, _) = client_async_with_config(url, tstream, Some(self.conf)).await?;
+        let (wsstream, _) = client_async_with_config(url, tstream, Some(self.conf))
+            .await
+            .with_context(|| format!("WebSocket upgrade failed (configured path {})", self.path))?;
         let tun = WebsocketTunnel {
             inner: StreamReader::new(StreamWrapper { inner: wsstream }),
         };
