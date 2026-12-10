@@ -1,0 +1,13 @@
+[server]
+bind_addr = "127.0.0.1:42080"
+default_token = "replace-with-a-strong-random-token"
+
+[server.transport]
+type = "websocket"
+
+[server.transport.websocket]
+tls = false
+path = "/_tunnel/ws"
+
+[server.services.ssh]
+bind_addr = "0.0.0.0:5202"

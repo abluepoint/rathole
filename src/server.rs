@@ -15,8 +15,9 @@ use backoff::ExponentialBackoff;
 
 use rand::RngCore;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{self, copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, RwLock};
@@ -142,7 +143,7 @@ impl<T: 'static + Transport> Server<T> {
             .transport
             .bind(&self.config.bind_addr)
             .await
-            .with_context(|| "Failed to listen at `server.bind_addr`")?;
+            .with_context(|| format!("Failed to bind server listener {}", self.config.bind_addr))?;
         info!("Listening at {}", self.config.bind_addr);
 
         // Retry at least every 100ms
@@ -152,6 +153,7 @@ impl<T: 'static + Transport> Server<T> {
             ..Default::default()
         };
 
+        let failure_logs = Arc::new(HandshakeWarnings::default());
         // Wait for connections and shutdown signals
         loop {
             tokio::select! {
@@ -182,23 +184,28 @@ impl<T: 'static + Transport> Server<T> {
                             // Do transport handshake with a timeout
                             match time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT), self.transport.handshake(conn)).await {
                                 Ok(conn) => {
-                                    match conn.with_context(|| "Failed to do transport handshake") {
+                                    match conn {
                                         Ok(conn) => {
                                             let services = self.services.clone();
                                             let control_channels = self.control_channels.clone();
                                             let server_config = self.config.clone();
+                                            let failure_logs = failure_logs.clone();
                                             tokio::spawn(async move {
                                                 if let Err(err) = handle_connection(conn, services, control_channels, server_config).await {
-                                                    error!("{:#}", err);
+                                                    if peer_disconnected(&err) {
+                                                        debug!(error = %format_args!("{err:#}"), "Peer disconnected during protocol handshake");
+                                                    } else {
+                                                        failure_logs.report(addr, "protocol", format!("{err:#}"));
+                                                    }
                                                 }
                                             }.instrument(info_span!("connection", %addr)));
                                         }, Err(e) => {
-                                            error!("{:#}", e);
+                                            failure_logs.report(addr, "transport", format!("{e:#}"));
                                         }
                                     }
                                 },
-                                Err(e) => {
-                                    error!("Transport handshake timeout: {}", e);
+                                Err(_) => {
+                                    failure_logs.report(addr, "transport", format!("Handshake timed out after {HANDSHAKE_TIMEOUT}s"));
                                 }
                             }
                         }
@@ -273,6 +280,59 @@ async fn handle_connection<T: 'static + Transport>(
     Ok(())
 }
 
+struct HandshakeWarning {
+    cause: String,
+    reported_at: Instant,
+    suppressed: u64,
+}
+
+#[derive(Default)]
+struct HandshakeWarnings(Mutex<HashMap<(IpAddr, &'static str), HandshakeWarning>>);
+
+impl HandshakeWarnings {
+    fn report(&self, peer: SocketAddr, stage: &'static str, cause: String) {
+        let key = (peer.ip(), stage);
+        let now = Instant::now();
+        let mut entries = self.0.lock().unwrap();
+        let suppressed = match entries.get_mut(&key) {
+            Some(previous) if previous.cause == cause
+                && previous.reported_at.elapsed() < Duration::from_secs(30) => {
+                previous.suppressed += 1;
+                return;
+            }
+            Some(previous) => previous.suppressed,
+            None => 0,
+        };
+
+        // ponytail: bound memory for high-cardinality peer IPs.
+        if entries.len() >= 128 && !entries.contains_key(&key) {
+            if let Some(oldest) = entries.iter().min_by_key(|(_, entry)| entry.reported_at).map(|(key, _)| *key) {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, HandshakeWarning { cause: cause.clone(), reported_at: now, suppressed: 0 });
+        drop(entries);
+        warn!(%peer, stage, error = %cause, suppressed, "Inbound handshake rejected");
+    }
+}
+
+fn peer_disconnected(error: &anyhow::Error) -> bool {
+    error.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|error| {
+        use io::ErrorKind::*;
+        if matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) {
+            return true;
+        }
+        #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
+        {
+            use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+            if let Some(ws) = error.get_ref().and_then(|inner| inner.downcast_ref::<Error>()) {
+                return matches!(ws, Error::ConnectionClosed | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake));
+            }
+        }
+        false
+    })
+}
+
 async fn do_control_channel_handshake<T: 'static + Transport>(
     mut conn: T::Stream,
     services: Arc<RwLock<HashMap<ServiceDigest, ServerServiceConfig>>>,
@@ -280,7 +340,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     service_digest: ServiceDigest,
     server_config: Arc<ServerConfig>,
 ) -> Result<()> {
-    info!("Try to handshake a control channel");
+    debug!("Starting control channel handshake");
 
     T::hint(&conn, SocketOpts::for_control_channel());
 
@@ -303,7 +363,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
         None => {
             conn.write_all(&bincode::serialize(&Ack::ServiceNotExist).unwrap())
                 .await?;
-            bail!("No such a service {}", hex::encode(service_digest));
+            bail!("Service is not configured on the server");
         }
     }
     .to_owned();
@@ -322,12 +382,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     if session_key != d {
         conn.write_all(&bincode::serialize(&Ack::AuthFailed).unwrap())
             .await?;
-        debug!(
-            "Expect {}, but got {}",
-            hex::encode(session_key),
-            hex::encode(d)
-        );
-        bail!("Service {} failed the authentication", service_name);
+        bail!("Authentication rejected for service {}", service_name);
     } else {
         let mut h = control_channels.write().await;
 

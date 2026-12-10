@@ -195,7 +195,7 @@ async fn do_data_channel_handshake<T: Transport>(
                 .map_err(backoff::Error::transient)
         },
         |e, duration| {
-            warn!("{:#}. Retry in {:?}", e, duration);
+            debug!(retry_in = ?duration, error = %format_args!("{e:#}"), "Retrying data channel connection");
         },
     )
     .await?;
@@ -405,20 +405,29 @@ struct ControlChannelHandle {
     shutdown_tx: oneshot::Sender<u8>,
 }
 
+struct RetryLog {
+    cause: String,
+    reported_at: Instant,
+    suppressed: u64,
+}
+
 impl<T: 'static + Transport> ControlChannel<T> {
     #[instrument(skip_all)]
-    async fn run(&mut self) -> Result<()> {
+    async fn run(&mut self, retry_log: &mut Option<RetryLog>) -> Result<()> {
         // Bound DNS, transport negotiation and protocol authentication together.
         // A connected but silent peer must not prevent subsequent retries.
         let handshake = async {
             let mut remote_addr = AddrMaybeCached::new(&self.remote_addr);
-            remote_addr.resolve().await?;
+            remote_addr
+                .resolve()
+                .await
+                .context("Server address resolution failed")?;
 
             let mut conn = self
                 .transport
                 .connect(&remote_addr)
                 .await
-                .with_context(|| format!("Failed to connect to {}", &self.remote_addr))?;
+                .context("Server transport connection failed")?;
             T::hint(&conn, SocketOpts::for_control_channel());
 
             // Send hello
@@ -454,9 +463,11 @@ impl<T: 'static + Transport> ControlChannel<T> {
             debug!("Reading ack");
             match read_ack(&mut conn).await? {
                 Ack::Ok => {}
-                v => {
-                    return Err(anyhow!("{}", v))
-                        .with_context(|| format!("Authentication failed: {}", self.service.name));
+                Ack::ServiceNotExist => {
+                    bail!("Service is not configured on the server; check the server mapping and approval state");
+                }
+                Ack::AuthFailed => {
+                    bail!("Server rejected the service token; check that both peers have the current configuration");
                 }
             }
 
@@ -470,7 +481,7 @@ impl<T: 'static + Transport> ControlChannel<T> {
         };
 
         // Channel ready
-        info!("Control channel established");
+        info!(reconnected = retry_log.take().is_some(), "Control channel established");
 
         // Socket options for the data channel
         let socket_opts = SocketOpts::from_client_cfg(&self.service);
@@ -514,7 +525,7 @@ impl<T: 'static + Transport> ControlChannel<T> {
 }
 
 impl ControlChannelHandle {
-    #[instrument(name="handle", skip_all, fields(service = %service.name))]
+    #[instrument(name="handle", skip_all, fields(service = %service.name, remote = %remote_addr))]
     fn new<T: 'static + Transport>(
         service: ClientServiceConfig,
         remote_addr: String,
@@ -523,7 +534,7 @@ impl ControlChannelHandle {
     ) -> ControlChannelHandle {
         let digest = protocol::digest(service.name.as_bytes());
 
-        info!("Starting {}", hex::encode(digest));
+        info!("Starting control channel");
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
         let mut retry_backoff = run_control_chan_backoff(service.retry_interval.unwrap());
@@ -540,12 +551,9 @@ impl ControlChannelHandle {
         tokio::spawn(
             async move {
                 let mut start = Instant::now();
+                let mut retry_log: Option<RetryLog> = None;
 
-                while let Err(err) = s
-                    .run()
-                    .await
-                    .with_context(|| "Failed to run the control channel")
-                {
+                while let Err(err) = s.run(&mut retry_log).await {
                     if s.shutdown_rx.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
                         break;
                     }
@@ -556,7 +564,17 @@ impl ControlChannelHandle {
                     }
 
                     if let Some(duration) = retry_backoff.next_backoff() {
-                        error!("{:#}. Retry in {:?}...", err, duration);
+                        let cause = format!("{err:#}");
+                        if let Some(previous) = retry_log.as_mut().filter(|previous| {
+                            previous.cause == cause && previous.reported_at.elapsed() < Duration::from_secs(30)
+                        }) {
+                            previous.suppressed += 1;
+                        } else {
+                            let suppressed = retry_log.as_ref().map_or(0, |previous| previous.suppressed);
+                            warn!(error = %cause, retry_in = ?duration, suppressed,
+                                "Control channel failed; retrying");
+                            retry_log = Some(RetryLog { cause, reported_at: Instant::now(), suppressed: 0 });
+                        }
                         time::sleep(duration).await;
                     } else {
                         // Should never reach

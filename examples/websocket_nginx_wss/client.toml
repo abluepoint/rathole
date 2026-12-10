@@ -1,0 +1,16 @@
+[client]
+remote_addr = "example.com:8443"
+default_token = "replace-with-a-strong-random-token"
+
+[client.transport]
+type = "websocket"
+
+[client.transport.tls]
+hostname = "example.com"
+
+[client.transport.websocket]
+tls = true
+path = "/_tunnel/ws"
+
+[client.services.ssh]
+local_addr = "127.0.0.1:22"
