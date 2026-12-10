@@ -1,0 +1,23 @@
+name: rathole-client
+
+services:
+  rathole-client:
+    image: ${RATHOLE_IMAGE:-rathole:websocket-noise-amd64}
+    container_name: rathole-client
+    restart: unless-stopped
+    command: ["--client", "/app/client.toml"]
+    environment:
+      RATHOLE_STATE_DIR: /app/ids
+      RUST_LOG: ${RUST_LOG:-info}
+    # Linux 默认方案：容器可直接访问宿主机 127.0.0.1 上的本地服务。
+    network_mode: host
+    volumes:
+      - ./client.toml:/app/client.toml:ro
+      - ./ids:/app/ids
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

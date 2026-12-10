@@ -98,9 +98,14 @@ pub struct ConfigWatcherHandle {
 }
 
 impl ConfigWatcherHandle {
-    pub async fn new(path: &Path, shutdown_rx: broadcast::Receiver<bool>) -> Result<Self> {
+    pub async fn new(
+        path: &Path,
+        state_dir_override: Option<PathBuf>,
+        shutdown_rx: broadcast::Receiver<bool>,
+    ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let origin_cfg = Config::from_file(path).await?;
+        let origin_cfg =
+            Config::from_file_with_state_dir(path, state_dir_override.as_deref()).await?;
 
         // Initial start
         event_tx
@@ -112,6 +117,7 @@ impl ConfigWatcherHandle {
             shutdown_rx,
             event_tx,
             origin_cfg,
+            state_dir_override,
         ));
 
         Ok(ConfigWatcherHandle { event_rx })
@@ -125,6 +131,7 @@ async fn config_watcher(
     mut shutdown_rx: broadcast::Receiver<bool>,
     _event_tx: mpsc::UnboundedSender<ConfigChange>,
     _old: Config,
+    _state_dir_override: Option<PathBuf>,
 ) -> Result<()> {
     // Do nothing except waiting for ctrl-c
     let _ = shutdown_rx.recv().await;
@@ -138,6 +145,7 @@ async fn config_watcher(
     mut shutdown_rx: broadcast::Receiver<bool>,
     event_tx: mpsc::UnboundedSender<ConfigChange>,
     mut old: Config,
+    state_dir_override: Option<PathBuf>,
 ) -> Result<()> {
     let (fevent_tx, mut fevent_rx) = mpsc::unbounded_channel();
     let path = if path.is_absolute() {
@@ -171,7 +179,7 @@ async fn config_watcher(
             match e {
               Some(_) => {
                     info!("Rescan the configuration");
-                    let new = match Config::from_file(&path).await.with_context(|| "The changed configuration is invalid. Ignored") {
+                    let new = match Config::from_file_with_state_dir(&path, state_dir_override.as_deref()).await.with_context(|| "The changed configuration is invalid. Ignored") {
                       Ok(v) => v,
                       Err(e) => {
                         error!("{:#}", e);

@@ -19,6 +19,7 @@ rathole 客户端
 - [客户端配置](../examples/websocket_nginx_wss/client.toml)
 - [服务端配置](../examples/websocket_nginx_wss/server.toml)
 - [Nginx 配置](../examples/websocket_nginx_wss/nginx.conf)
+- [`websocket-noise` 服务端与客户端 Docker Compose 指南](./websocket-noise-docker-compose.zh-CN.md)
 
 示例使用以下三项部署值，修改时必须保持三处一致：
 
@@ -32,6 +33,8 @@ rathole 客户端
 
 客户端到 Nginx 的 `[client.transport.websocket].tls` 必须为 `true`。Nginx 已经终止 TLS，因此服务端回环连接的 `[server.transport.websocket].tls` 使用 `false`。
 
+如果 TLS 会在受管代理处终止，而仍需让代理无法读取 rathole 的 token、Hello/Auth 和转发内容，请在两端把 transport 类型改为 `websocket-noise`，并按 [`websocket-noise` 中文部署指南](./websocket-noise.zh-CN.md)配置独立状态目录。Nginx 的同域名、任意公网端口和精确 path 拓扑保持不变。
+
 ## 部署步骤
 
 1. 把示例域名、端口、路径、证书路径、服务 token 和实际业务地址替换为部署值。
@@ -40,7 +43,7 @@ rathole 客户端
 4. 执行 `nginx -t`，确认配置通过后再按现有运维流程平滑重载 Nginx。
 5. 在客户端启动 `rathole client.toml`，确认实际转发服务可访问。
 
-若 Nginx 与 rathole 服务端不在同一网络命名空间，不能直接照搬 `127.0.0.1`；应改用只对反向代理可达的私有地址，并通过防火墙限制来源。
+若 Nginx 与 rathole 服务端不在同一网络命名空间，不能直接照搬 `127.0.0.1`；应改用只对反向代理可达的私有地址，并通过防火墙限制来源。Nginx 在宿主机、rathole 在 Docker 时，rathole 应在容器内监听 `0.0.0.0`，Docker 再将该端口发布到宿主机 `127.0.0.1`；具体示例见 [Docker Compose 指南](./websocket-noise-docker-compose.zh-CN.md)。
 
 ## 路径行为
 

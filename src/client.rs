@@ -25,6 +25,11 @@ use tracing::{debug, error, info, instrument, trace, warn, Instrument, Span};
 use crate::transport::NoiseTransport;
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
 use crate::transport::TlsTransport;
+#[cfg(all(
+    feature = "noise",
+    any(feature = "websocket-native-tls", feature = "websocket-rustls")
+))]
+use crate::transport::WebsocketNoiseTransport;
 #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
 use crate::transport::WebsocketTransport;
 
@@ -72,6 +77,23 @@ pub async fn run_client(
                 client.run(shutdown_rx, update_rx).await
             }
             #[cfg(not(any(feature = "websocket-native-tls", feature = "websocket-rustls")))]
+            crate::helper::feature_neither_compile("websocket-native-tls", "websocket-rustls")
+        }
+        TransportType::WebsocketNoise => {
+            #[cfg(all(
+                feature = "noise",
+                any(feature = "websocket-native-tls", feature = "websocket-rustls")
+            ))]
+            {
+                let mut client = Client::<WebsocketNoiseTransport>::from(config).await?;
+                client.run(shutdown_rx, update_rx).await
+            }
+            #[cfg(not(feature = "noise"))]
+            crate::helper::feature_not_compile("noise");
+            #[cfg(all(
+                feature = "noise",
+                not(any(feature = "websocket-native-tls", feature = "websocket-rustls"))
+            ))]
             crate::helper::feature_neither_compile("websocket-native-tls", "websocket-rustls")
         }
     }

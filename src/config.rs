@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 use url::Url;
 
@@ -51,6 +51,31 @@ pub enum TransportType {
     Noise,
     #[serde(rename = "websocket")]
     Websocket,
+    #[serde(rename = "websocket-noise")]
+    WebsocketNoise,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportRole {
+    Client,
+    Server,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransportRuntimeConfig {
+    pub role: TransportRole,
+    pub state_dir: PathBuf,
+    pub default_token: MaskedString,
+}
+
+impl Debug for TransportRuntimeConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransportRuntimeConfig")
+            .field("role", &self.role)
+            .field("state_dir", &self.state_dir)
+            .field("default_token", &"MASKED")
+            .finish()
+    }
 }
 
 /// Per service config
@@ -194,6 +219,8 @@ pub struct TransportConfig {
     pub tls: Option<TlsConfig>,
     pub noise: Option<NoiseConfig>,
     pub websocket: Option<WebsocketConfig>,
+    #[serde(skip)]
+    pub runtime: Option<TransportRuntimeConfig>,
 }
 
 fn default_heartbeat_timeout() -> u64 {
@@ -262,6 +289,11 @@ impl Config {
     }
 
     fn validate_server_config(server: &mut ServerConfig) -> Result<()> {
+        Config::validate_websocket_noise_tokens(
+            &server.transport,
+            server.default_token.as_ref(),
+            std::iter::empty(),
+        )?;
         // Validate services
         for (name, s) in &mut server.services {
             s.name = name.clone();
@@ -273,12 +305,26 @@ impl Config {
             }
         }
 
+        Config::validate_websocket_noise_tokens(
+            &server.transport,
+            server.default_token.as_ref(),
+            server
+                .services
+                .values()
+                .filter_map(|service| service.token.as_ref()),
+        )?;
+
         Config::validate_transport_config(&server.transport, true)?;
 
         Ok(())
     }
 
     fn validate_client_config(client: &mut ClientConfig) -> Result<()> {
+        Config::validate_websocket_noise_tokens(
+            &client.transport,
+            client.default_token.as_ref(),
+            std::iter::empty(),
+        )?;
         // Validate services
         for (name, s) in &mut client.services {
             s.name = name.clone();
@@ -293,8 +339,37 @@ impl Config {
             }
         }
 
+        Config::validate_websocket_noise_tokens(
+            &client.transport,
+            client.default_token.as_ref(),
+            client
+                .services
+                .values()
+                .filter_map(|service| service.token.as_ref()),
+        )?;
+
         Config::validate_transport_config(&client.transport, false)?;
 
+        Ok(())
+    }
+
+    fn validate_websocket_noise_tokens<'a>(
+        transport: &TransportConfig,
+        default_token: Option<&'a MaskedString>,
+        mut service_tokens: impl Iterator<Item = &'a MaskedString>,
+    ) -> Result<()> {
+        if transport.transport_type != TransportType::WebsocketNoise {
+            return Ok(());
+        }
+
+        let default_token =
+            default_token.ok_or_else(|| anyhow!("websocket-noise requires default_token"))?;
+        if default_token.as_bytes().len() < 32 {
+            bail!("websocket-noise default_token must contain at least 32 UTF-8 bytes");
+        }
+        if service_tokens.any(|token| token != default_token) {
+            bail!("websocket-noise service tokens must equal default_token");
+        }
         Ok(())
     }
 
@@ -328,7 +403,7 @@ impl Config {
                 // The check is done in transport
                 Ok(())
             }
-            TransportType::Websocket => {
+            TransportType::Websocket | TransportType::WebsocketNoise => {
                 if let Some(websocket) = config.websocket.as_ref() {
                     if !websocket.path.starts_with('/') {
                         bail!("WebSocket path must start with `/`");
@@ -344,6 +419,8 @@ impl Config {
                     if url.path() != websocket.path {
                         bail!("WebSocket path must be a valid URL path");
                     }
+                } else if config.transport_type == TransportType::WebsocketNoise {
+                    bail!("Missing websocket configuration for websocket-noise");
                 }
                 Ok(())
             }
@@ -351,12 +428,63 @@ impl Config {
     }
 
     pub async fn from_file(path: &Path) -> Result<Config> {
+        Self::from_file_with_state_dir(path, None).await
+    }
+
+    pub async fn from_file_with_state_dir(
+        path: &Path,
+        state_dir_override: Option<&Path>,
+    ) -> Result<Config> {
         let s: String = fs::read_to_string(path)
             .await
             .with_context(|| format!("Failed to read the config {:?}", path))?;
-        Config::from_str(&s).with_context(|| {
+        let mut config = Config::from_str(&s).with_context(|| {
             "Configuration is invalid. Please refer to the configuration specification."
-        })
+        })?;
+        let state_dir = Self::resolve_state_dir(path, state_dir_override)?;
+        if let Some(server) = config.server.as_mut() {
+            if server.transport.transport_type == TransportType::WebsocketNoise {
+                server.transport.runtime = Some(TransportRuntimeConfig {
+                    role: TransportRole::Server,
+                    state_dir: state_dir.clone(),
+                    default_token: server
+                        .default_token
+                        .clone()
+                        .expect("validated default_token"),
+                });
+            }
+        }
+        if let Some(client) = config.client.as_mut() {
+            if client.transport.transport_type == TransportType::WebsocketNoise {
+                client.transport.runtime = Some(TransportRuntimeConfig {
+                    role: TransportRole::Client,
+                    state_dir,
+                    default_token: client
+                        .default_token
+                        .clone()
+                        .expect("validated default_token"),
+                });
+            }
+        }
+        Ok(config)
+    }
+
+    fn resolve_state_dir(path: &Path, state_dir_override: Option<&Path>) -> Result<PathBuf> {
+        if let Some(path) = state_dir_override {
+            return Ok(path.to_path_buf());
+        }
+        if let Some(path) = std::env::var_os("RATHOLE_STATE_DIR") {
+            return Ok(PathBuf::from(path));
+        }
+        let config_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        Ok(config_path
+            .parent()
+            .ok_or_else(|| anyhow!("configuration file has no parent directory"))?
+            .join("ids"))
     }
 }
 
@@ -439,6 +567,61 @@ tls = false
 bind_addr = "127.0.0.1:2334"
 "#
         )
+    }
+
+    fn websocket_noise_server_config(
+        default_token: Option<&str>,
+        service_token: Option<&str>,
+    ) -> String {
+        let default_token = default_token
+            .map(|value| format!("default_token = {:?}", value))
+            .unwrap_or_default();
+        let service_token = service_token
+            .map(|value| format!("token = {:?}", value))
+            .unwrap_or_default();
+        format!(
+            r#"
+[server]
+bind_addr = "127.0.0.1:2333"
+{default_token}
+
+[server.transport]
+type = "websocket-noise"
+
+[server.transport.websocket]
+tls = false
+path = "/tunnel"
+
+[server.services.test]
+bind_addr = "127.0.0.1:2334"
+{service_token}
+"#
+        )
+    }
+
+    #[test]
+    fn websocket_noise_accepts_one_strong_shared_default_token() {
+        let token = "0123456789abcdef0123456789abcdef";
+        Config::from_str(&websocket_noise_server_config(Some(token), None)).unwrap();
+    }
+
+    #[test]
+    fn websocket_noise_requires_a_default_token_of_at_least_32_utf8_bytes() {
+        let missing = Config::from_str(&websocket_noise_server_config(None, None)).unwrap_err();
+        assert!(missing.to_string().contains("default_token"));
+
+        let short = Config::from_str(&websocket_noise_server_config(Some("short-token"), None))
+            .unwrap_err();
+        assert!(short.to_string().contains("32"));
+    }
+
+    #[test]
+    fn websocket_noise_rejects_a_service_token_that_differs_from_default() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let error =
+            Config::from_str(&websocket_noise_server_config(Some(token), Some(other))).unwrap_err();
+        assert!(error.to_string().contains("must equal default_token"));
     }
 
     #[test]

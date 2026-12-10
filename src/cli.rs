@@ -52,6 +52,10 @@ pub struct Cli {
     #[clap(parse(from_os_str), name = "CONFIG")]
     pub config_path: Option<std::path::PathBuf>,
 
+    /// Directory for persistent websocket-noise identities and trust state
+    #[clap(long, parse(from_os_str))]
+    pub state_dir: Option<std::path::PathBuf>,
+
     /// Run as a server
     #[clap(long, short, group = "mode")]
     pub server: bool,

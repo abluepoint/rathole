@@ -1,0 +1,29 @@
+name: rathole-server
+
+services:
+  rathole-server:
+    image: ${RATHOLE_IMAGE:-rathole:websocket-noise-amd64}
+    container_name: rathole-server
+    restart: unless-stopped
+    command: ["--server", "/app/server.toml"]
+    environment:
+      RATHOLE_STATE_DIR: /app/ids
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      # 仅允许宿主机 Nginx 访问 WebSocket 后端。
+      - "127.0.0.1:${RATHOLE_BACKEND_PORT:-12333}:12333"
+      # 示例业务入口；应按实际暴露范围配置防火墙。
+      - "${RATHOLE_SERVICE_PORT:-6768}:6768"
+    volumes:
+      - ./server.toml:/app/server.toml:ro
+      - rathole-server-ids:/app/ids
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  rathole-server-ids:
