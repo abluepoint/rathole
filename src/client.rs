@@ -684,7 +684,7 @@ mod recovery_tests {
             // Keep the TCP connection alive, but never reply to the hello.
             std::future::pending::<()>().await;
         });
-        let result = time::timeout(Duration::from_secs(6), channel.run()).await;
+        let result = time::timeout(Duration::from_secs(6), channel.run(&mut None)).await;
         peer.abort();
         assert!(
             result.is_ok(),
@@ -711,7 +711,7 @@ mod recovery_tests {
             shutdown_tx.send(0).unwrap();
             std::future::pending::<()>().await;
         });
-        let result = time::timeout(Duration::from_millis(200), channel.run()).await;
+        let result = time::timeout(Duration::from_millis(200), channel.run(&mut None)).await;
         peer.abort();
         assert!(result.is_ok(), "shutdown ignored during handshake");
         assert!(result.unwrap().is_ok());
