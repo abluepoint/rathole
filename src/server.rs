@@ -365,22 +365,23 @@ async fn do_data_channel_handshake<T: 'static + Transport>(
 ) -> Result<()> {
     debug!("Try to handshake a data channel");
 
-    // Validate
-    let control_channels_guard = control_channels.read().await;
-    match control_channels_guard.get2(&nonce) {
-        Some(handle) => {
+    // Clone the sender under the lock, then release the lock before waiting
+    // for capacity. Reconnection must be able to replace a stalled channel.
+    let sender = {
+        let channels = control_channels.read().await;
+        channels.get2(&nonce).map(|handle| {
             T::hint(&conn, SocketOpts::from_server_cfg(&handle.service));
-
-            // Send the data channel to the corresponding control channel
-            handle
-                .data_ch_tx
+            handle.data_ch_tx.clone()
+        })
+    };
+    match sender {
+        Some(sender) => {
+            sender
                 .send(conn)
                 .await
                 .with_context(|| "Data channel for a stale control channel")?;
         }
-        None => {
-            warn!("Data channel has incorrect nonce");
-        }
+        None => warn!("Data channel has incorrect nonce"),
     }
     Ok(())
 }
@@ -606,7 +607,14 @@ fn tcp_listen_and_send(
                             debug!("New visitor from {}", addr);
 
                             // Send the visitor to the connection pool
-                            let _ = tx.send(incoming).await;
+                            tokio::select! {
+                                result = tx.send(incoming) => {
+                                    if result.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ = shutdown_rx.recv() => break,
+                            }
                         }
                     }
                 },
@@ -711,4 +719,94 @@ async fn run_udp_connection_pool<T: Transport>(
     debug!("UDP pool dropped");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    async fn connection_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn full_data_queue_does_not_block_reconnection() {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (first, _peer) = connection_pair().await;
+        tx.send(first).await.unwrap();
+        let channels = Arc::new(RwLock::new(ControlChannelMap::<TcpTransport>::new()));
+        let digest = [1; HASH_WIDTH_IN_BYTES];
+        let nonce = [2; HASH_WIDTH_IN_BYTES];
+        assert!(channels
+            .write()
+            .await
+            .insert(
+                digest,
+                nonce,
+                ControlChannelHandle {
+                    _shutdown_tx: shutdown_tx,
+                    data_ch_tx: tx,
+                    service: ServerServiceConfig::default(),
+                }
+            )
+            .is_ok());
+        let (second, _peer2) = connection_pair().await;
+        let handshake = do_data_channel_handshake::<TcpTransport>(second, channels.clone(), nonce);
+        tokio::pin!(handshake);
+        // Poll the actual handoff until it blocks on the full queue.
+        tokio::select! {
+            result = &mut handshake => panic!("handoff unexpectedly finished: {:?}", result),
+            _ = time::sleep(Duration::from_millis(20)) => {}
+        }
+        let mut guard = time::timeout(Duration::from_millis(100), channels.write())
+            .await
+            .expect("full data queue prevents replacing the dead control channel");
+        guard.remove1(&digest);
+        drop(guard);
+        rx.close();
+        assert!(handshake.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn full_visitor_queue_releases_listener_on_shutdown() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (requests, mut request_rx) = mpsc::unbounded_channel();
+        let _visitors = tcp_listen_and_send(addr.to_string(), requests, shutdown_rx);
+        let mut clients = Vec::new();
+        time::timeout(Duration::from_secs(10), async {
+            for _ in 0..=CHAN_SIZE {
+                let client = loop {
+                    match TcpStream::connect(addr).await {
+                        Ok(client) => break client,
+                        Err(_) => time::sleep(Duration::from_millis(1)).await,
+                    }
+                };
+                clients.push(client);
+                request_rx.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        shutdown_tx.send(true).unwrap();
+        time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(listener) = TcpListener::bind(addr).await {
+                    drop(listener);
+                    break;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("old full visitor queue keeps the service port bound after shutdown");
+    }
 }

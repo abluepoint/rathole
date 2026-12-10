@@ -1,0 +1,21 @@
+FROM rust:1.71.0-bookworm@sha256:f8393f129ebef5e149ddfdad6ec1a3d331f60059e351aaaae46afc55139aff07 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY . .
+RUN cargo build --locked --release
+
+FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/ids && chown -R 1000:1000 /app && chmod 0700 /app/ids
+ARG SOURCE_REVISION
+ARG SOURCE_SHA256
+LABEL org.opencontainers.image.title="rathole websocket-noise" \
+      org.opencontainers.image.version="v1.0.2" \
+      org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      com.abluepoint.source-sha256="${SOURCE_SHA256}"
+WORKDIR /app
+COPY --from=builder --chown=1000:1000 /build/target/release/rathole /app/rathole
+ENV RATHOLE_STATE_DIR=/app/ids
+VOLUME ["/app/ids"]
+USER 1000:1000
+ENTRYPOINT ["/app/rathole"]

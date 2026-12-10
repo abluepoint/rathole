@@ -227,7 +227,8 @@ async fn run_data_channel<T: Transport>(args: Arc<RunDataChannelArgs<T>>) -> Res
             if args.service.service_type != ServiceType::Udp {
                 bail!("Expect UDP traffic. Please check the configuration.")
             }
-            run_data_channel_for_udp::<T>(conn, &args.service.local_addr, args.service.prefer_ipv6).await?;
+            run_data_channel_for_udp::<T>(conn, &args.service.local_addr, args.service.prefer_ipv6)
+                .await?;
         }
     }
     Ok(())
@@ -255,7 +256,11 @@ async fn run_data_channel_for_tcp<T: Transport>(
 type UdpPortMap = Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>;
 
 #[instrument(skip(conn))]
-async fn run_data_channel_for_udp<T: Transport>(conn: T::Stream, local_addr: &str, prefer_ipv6: bool) -> Result<()> {
+async fn run_data_channel_for_udp<T: Transport>(
+    conn: T::Stream,
+    local_addr: &str,
+    prefer_ipv6: bool,
+) -> Result<()> {
     debug!("New data channel starts forwarding");
 
     let port_map: UdpPortMap = Arc::new(RwLock::new(HashMap::new()));
@@ -403,52 +408,66 @@ struct ControlChannelHandle {
 impl<T: 'static + Transport> ControlChannel<T> {
     #[instrument(skip_all)]
     async fn run(&mut self) -> Result<()> {
-        let mut remote_addr = AddrMaybeCached::new(&self.remote_addr);
-        remote_addr.resolve().await?;
+        // Bound DNS, transport negotiation and protocol authentication together.
+        // A connected but silent peer must not prevent subsequent retries.
+        let handshake = async {
+            let mut remote_addr = AddrMaybeCached::new(&self.remote_addr);
+            remote_addr.resolve().await?;
 
-        let mut conn = self
-            .transport
-            .connect(&remote_addr)
-            .await
-            .with_context(|| format!("Failed to connect to {}", &self.remote_addr))?;
-        T::hint(&conn, SocketOpts::for_control_channel());
+            let mut conn = self
+                .transport
+                .connect(&remote_addr)
+                .await
+                .with_context(|| format!("Failed to connect to {}", &self.remote_addr))?;
+            T::hint(&conn, SocketOpts::for_control_channel());
 
-        // Send hello
-        debug!("Sending hello");
-        let hello_send =
-            Hello::ControlChannelHello(CURRENT_PROTO_VERSION, self.digest[..].try_into().unwrap());
-        conn.write_all(&bincode::serialize(&hello_send).unwrap())
-            .await?;
-        conn.flush().await?;
+            // Send hello
+            debug!("Sending hello");
+            let hello_send = Hello::ControlChannelHello(
+                CURRENT_PROTO_VERSION,
+                self.digest[..].try_into().unwrap(),
+            );
+            conn.write_all(&bincode::serialize(&hello_send).unwrap())
+                .await?;
+            conn.flush().await?;
 
-        // Read hello
-        debug!("Reading hello");
-        let nonce = match read_hello(&mut conn).await? {
-            ControlChannelHello(_, d) => d,
-            _ => {
-                bail!("Unexpected type of hello");
+            // Read hello
+            debug!("Reading hello");
+            let nonce = match read_hello(&mut conn).await? {
+                ControlChannelHello(_, d) => d,
+                _ => {
+                    bail!("Unexpected type of hello");
+                }
+            };
+
+            // Send auth
+            debug!("Sending auth");
+            let mut concat = Vec::from(self.service.token.as_ref().unwrap().as_bytes());
+            concat.extend_from_slice(&nonce);
+
+            let session_key = protocol::digest(&concat);
+            let auth = Auth(session_key);
+            conn.write_all(&bincode::serialize(&auth).unwrap()).await?;
+            conn.flush().await?;
+
+            // Read ack
+            debug!("Reading ack");
+            match read_ack(&mut conn).await? {
+                Ack::Ok => {}
+                v => {
+                    return Err(anyhow!("{}", v))
+                        .with_context(|| format!("Authentication failed: {}", self.service.name));
+                }
             }
+
+            Ok::<_, anyhow::Error>((conn, remote_addr, session_key))
         };
-
-        // Send auth
-        debug!("Sending auth");
-        let mut concat = Vec::from(self.service.token.as_ref().unwrap().as_bytes());
-        concat.extend_from_slice(&nonce);
-
-        let session_key = protocol::digest(&concat);
-        let auth = Auth(session_key);
-        conn.write_all(&bincode::serialize(&auth).unwrap()).await?;
-        conn.flush().await?;
-
-        // Read ack
-        debug!("Reading ack");
-        match read_ack(&mut conn).await? {
-            Ack::Ok => {}
-            v => {
-                return Err(anyhow!("{}", v))
-                    .with_context(|| format!("Authentication failed: {}", self.service.name));
+        let (mut conn, remote_addr, session_key) = tokio::select! {
+            result = time::timeout(Duration::from_secs(5), handshake) => {
+                result.context("Control channel handshake timed out")??
             }
-        }
+            _ = &mut self.shutdown_rx => return Ok(()),
+        };
 
         // Channel ready
         info!("Control channel established");
@@ -556,5 +575,105 @@ impl ControlChannelHandle {
     fn shutdown(self) {
         // A send failure shows that the actor has already shutdown.
         let _ = self.shutdown_tx.send(0u8);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reconnects_after_stalled_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handle = ControlChannelHandle::new(
+            ClientServiceConfig {
+                name: "test".into(),
+                token: Some("test-token".into()),
+                retry_interval: Some(1),
+                ..Default::default()
+            },
+            listener.local_addr().unwrap().to_string(),
+            Arc::new(TcpTransport::new(&Default::default()).unwrap()),
+            1,
+        );
+        time::timeout(Duration::from_secs(8), async {
+            let (mut stalled, _) = listener.accept().await.unwrap();
+            read_hello(&mut stalled).await.unwrap();
+            // The first peer stays alive and silent while the client retries.
+            let (mut recovered, _) = listener.accept().await.unwrap();
+            read_hello(&mut recovered).await.unwrap();
+            let nonce = [3; HASH_WIDTH_IN_BYTES];
+            let hello = Hello::ControlChannelHello(CURRENT_PROTO_VERSION, nonce);
+            recovered
+                .write_all(&bincode::serialize(&hello).unwrap())
+                .await
+                .unwrap();
+            let auth = protocol::read_auth(&mut recovered).await.unwrap();
+            let mut expected = b"test-token".to_vec();
+            expected.extend_from_slice(&nonce);
+            assert_eq!(auth.0, protocol::digest(&expected));
+            recovered
+                .write_all(&bincode::serialize(&Ack::Ok).unwrap())
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("client failed to reconnect after a silent peer");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let mut channel = ControlChannel {
+            digest: protocol::digest(b"test"),
+            service: ClientServiceConfig {
+                token: Some("test-token".into()),
+                ..Default::default()
+            },
+            shutdown_rx,
+            remote_addr: listener.local_addr().unwrap().to_string(),
+            transport: Arc::new(TcpTransport::new(&Default::default()).unwrap()),
+            heartbeat_timeout: 1,
+        };
+        let peer = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            read_hello(&mut conn).await.unwrap();
+            // Keep the TCP connection alive, but never reply to the hello.
+            std::future::pending::<()>().await;
+        });
+        let result = time::timeout(Duration::from_secs(6), channel.run()).await;
+        peer.abort();
+        assert!(
+            result.is_ok(),
+            "stalled handshake never reaches the reconnect loop"
+        );
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_stalled_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let mut channel = ControlChannel {
+            digest: protocol::digest(b"test"),
+            service: ClientServiceConfig::default(),
+            shutdown_rx,
+            remote_addr: listener.local_addr().unwrap().to_string(),
+            transport: Arc::new(TcpTransport::new(&Default::default()).unwrap()),
+            heartbeat_timeout: 1,
+        };
+        let peer = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            read_hello(&mut conn).await.unwrap();
+            shutdown_tx.send(0).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = time::timeout(Duration::from_millis(200), channel.run()).await;
+        peer.abort();
+        assert!(result.is_ok(), "shutdown ignored during handshake");
+        assert!(result.unwrap().is_ok());
     }
 }
