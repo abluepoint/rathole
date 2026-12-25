@@ -189,6 +189,8 @@ impl<T: 'static + Transport> Client<T> {
 }
 
 struct RunDataChannelArgs<T: Transport> {
+    #[cfg(feature = "p2p")]
+    peer: Option<Arc<crate::p2p::Peer>>,
     session_key: Nonce,
     remote_addr: AddrMaybeCached,
     connector: Arc<T>,
@@ -242,6 +244,10 @@ async fn run_data_channel<T: Transport>(args: Arc<RunDataChannelArgs<T>>) -> Res
         DataChannelCmd::StartForwardTcp => {
             if args.service.service_type != ServiceType::Tcp {
                 bail!("Expect TCP traffic. Please check the configuration.")
+            }
+            #[cfg(feature = "p2p")]
+            if let Some(peer) = &args.peer {
+                return peer.forward(conn, None).await;
             }
             run_data_channel_for_tcp::<T>(conn, &args.service.local_addr).await?;
         }
@@ -436,6 +442,15 @@ struct RetryLog {
 impl<T: 'static + Transport> ControlChannel<T> {
     #[instrument(skip_all)]
     async fn run(&mut self, retry_log: &mut Option<RetryLog>) -> Result<()> {
+        #[cfg(feature = "p2p")]
+        let peer = crate::p2p::Peer::open(&self.service, &self.remote_addr)?;
+        #[cfg(feature = "p2p")]
+        if let Some(visitor) = peer.as_ref().filter(|p| p.visitor()) {
+            return tokio::select! {
+                result = visitor.listen() => result,
+                _ = &mut self.shutdown_rx => Ok(()),
+            };
+        }
         // Bound DNS, transport negotiation and protocol authentication together.
         // A connected but silent peer must not prevent subsequent retries.
         let handshake = async {
@@ -503,11 +518,19 @@ impl<T: 'static + Transport> ControlChannel<T> {
         };
 
         // Channel ready
-        info!(reconnected = retry_log.take().is_some(), "Control channel established");
+        info!(
+            reconnected = retry_log.take().is_some(),
+            "Control channel established"
+        );
 
         // Socket options for the data channel
         let socket_opts = SocketOpts::from_client_cfg(&self.service);
+        // P2P sessions end with their approved control channel.
+        #[cfg(feature = "p2p")]
+        let mut sessions = tokio::task::JoinSet::new();
         let data_ch_args = Arc::new(RunDataChannelArgs {
+            #[cfg(feature = "p2p")]
+            peer,
             session_key,
             remote_addr,
             connector: self.transport.clone(),
@@ -523,11 +546,20 @@ impl<T: 'static + Transport> ControlChannel<T> {
                     match val {
                         ControlChannelCmd::CreateDataChannel => {
                             let args = data_ch_args.clone();
-                            tokio::spawn(async move {
+                            let task = async move {
                                 if let Err(e) = run_data_channel(args).await.with_context(|| "Failed to run the data channel") {
                                     warn!("{:#}", e);
                                 }
-                            }.instrument(Span::current()));
+                            }.instrument(Span::current());
+                            #[cfg(feature = "p2p")]
+                            if data_ch_args.peer.is_some() {
+                                while sessions.try_join_next().is_some() {}
+                                if sessions.len() < 128 {
+                                    sessions.spawn(task);
+                                }
+                                continue;
+                            }
+                            tokio::spawn(task);
                         },
                         ControlChannelCmd::HeartBeat => ()
                     }

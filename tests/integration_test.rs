@@ -4,7 +4,7 @@ use rand::Rng;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::broadcast,
     time,
 };
@@ -40,21 +40,25 @@ fn init() {
 async fn tcp() -> Result<()> {
     init();
 
-    // Spawn a echo server
-    tokio::spawn(async move {
-        if let Err(e) = common::tcp::echo_server(ECHO_SERVER_ADDR).await {
-            panic!("Failed to run the echo server for testing: {:?}", e);
-        }
-    });
+    // Bind before starting the relay so a busy development port can never
+    // receive the random echo or ping-pong test payloads.
+    let echo = TcpListener::bind("127.0.0.1:0").await?;
+    let pingpong = TcpListener::bind("127.0.0.1:0").await?;
+    let echo_addr = echo.local_addr()?.to_string();
+    let pingpong_addr = pingpong.local_addr()?.to_string();
+    tokio::spawn(common::tcp::echo_server(echo));
+    tokio::spawn(common::tcp::pingpong_server(pingpong));
+    let fixtures = tempfile::tempdir()?;
+    let tcp_test = |name: &str| {
+        let path = fixtures.path().join(name);
+        let text = std::fs::read_to_string(format!("tests/for_tcp/{name}"))?
+            .replace(ECHO_SERVER_ADDR, &echo_addr)
+            .replace(PINGPONG_SERVER_ADDR, &pingpong_addr);
+        std::fs::write(&path, text)?;
+        Ok(path.to_string_lossy().into_owned())
+    };
 
-    // Spawn a pingpong server
-    tokio::spawn(async move {
-        if let Err(e) = common::tcp::pingpong_server(PINGPONG_SERVER_ADDR).await {
-            panic!("Failed to run the pingpong server for testing: {:?}", e);
-        }
-    });
-
-    test("tests/for_tcp/tcp_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("tcp_transport.toml")?, Type::Tcp).await?;
 
     #[cfg(any(
          // FIXME: Self-signed certificate on macOS nativetls requires manual interference.
@@ -62,20 +66,20 @@ async fn tcp() -> Result<()> {
          // On other OS accept run with either
          all(not(target_os = "macos"), any(feature = "native-tls", feature = "rustls")),
      ))]
-    test("tests/for_tcp/tls_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("tls_transport.toml")?, Type::Tcp).await?;
 
     #[cfg(feature = "noise")]
-    test("tests/for_tcp/noise_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("noise_transport.toml")?, Type::Tcp).await?;
 
     #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
-    test("tests/for_tcp/websocket_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("websocket_transport.toml")?, Type::Tcp).await?;
 
     #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
-    test("tests/for_tcp/websocket_path_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("websocket_path_transport.toml")?, Type::Tcp).await?;
 
     #[cfg(not(target_os = "macos"))]
     #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
-    test("tests/for_tcp/websocket_tls_transport.toml", Type::Tcp).await?;
+    test(&tcp_test("websocket_tls_transport.toml")?, Type::Tcp).await?;
 
     Ok(())
 }
@@ -122,7 +126,7 @@ async fn udp() -> Result<()> {
 }
 
 #[instrument]
-async fn test(config_path: &'static str, t: Type) -> Result<()> {
+async fn test(config_path: &str, t: Type) -> Result<()> {
     if cfg!(not(all(feature = "client", feature = "server"))) {
         // Skip the test if the client or the server is not enabled
         return Ok(());
@@ -133,8 +137,9 @@ async fn test(config_path: &'static str, t: Type) -> Result<()> {
 
     // Start the client
     info!("start the client");
+    let client_path = config_path.to_owned();
     let client = tokio::spawn(async move {
-        run_rathole_client(config_path, client_shutdown_rx)
+        run_rathole_client(&client_path, client_shutdown_rx)
             .await
             .unwrap();
     });
@@ -144,8 +149,9 @@ async fn test(config_path: &'static str, t: Type) -> Result<()> {
 
     // Start the server
     info!("start the server");
+    let server_path = config_path.to_owned();
     let server = tokio::spawn(async move {
-        run_rathole_server(config_path, server_shutdown_rx)
+        run_rathole_server(&server_path, server_shutdown_rx)
             .await
             .unwrap();
     });
@@ -165,8 +171,9 @@ async fn test(config_path: &'static str, t: Type) -> Result<()> {
 
     info!("restart the client");
     let client_shutdown_rx = client_shutdown_tx.subscribe();
+    let client_path = config_path.to_owned();
     let client = tokio::spawn(async move {
-        run_rathole_client(config_path, client_shutdown_rx)
+        run_rathole_client(&client_path, client_shutdown_rx)
             .await
             .unwrap();
     });
@@ -186,8 +193,9 @@ async fn test(config_path: &'static str, t: Type) -> Result<()> {
 
     info!("restart the server");
     let server_shutdown_rx = server_shutdown_tx.subscribe();
+    let server_path = config_path.to_owned();
     let server = tokio::spawn(async move {
-        run_rathole_server(config_path, server_shutdown_rx)
+        run_rathole_server(&server_path, server_shutdown_rx)
             .await
             .unwrap();
     });

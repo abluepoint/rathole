@@ -86,15 +86,28 @@ use rustls as tls;
 pub(crate) use tls::TlsTransport;
 
 #[cfg(feature = "noise")]
-mod noise;
+pub(crate) mod noise;
 #[cfg(feature = "noise")]
 pub use noise::NoiseTransport;
 
 #[cfg(all(
     feature = "noise",
-    any(feature = "websocket-native-tls", feature = "websocket-rustls")
+    any(
+        feature = "p2p",
+        feature = "websocket-native-tls",
+        feature = "websocket-rustls"
+    )
 ))]
-mod websocket_noise_state;
+pub(crate) mod noise_pair;
+#[cfg(all(
+    feature = "noise",
+    any(
+        feature = "p2p",
+        feature = "websocket-native-tls",
+        feature = "websocket-rustls"
+    )
+))]
+pub(crate) mod websocket_noise_state;
 
 #[cfg(any(feature = "websocket-native-tls", feature = "websocket-rustls"))]
 mod websocket;

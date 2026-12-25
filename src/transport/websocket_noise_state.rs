@@ -121,6 +121,16 @@ impl StateStore {
         }
     }
 
+    #[cfg(feature = "p2p")]
+    pub fn load_or_create_peer_identity(&self) -> Result<Identity> {
+        if self.dir.join(CLIENT_PIN_FILE).try_exists()?
+            && !self.dir.join(CLIENT_IDENTITY_FILE).try_exists()?
+        {
+            bail!("paired identity is missing, restore it or rotate the P2P key");
+        }
+        self.load_or_create_client_identity()
+    }
+
     pub fn load_or_create_client_identity(&self) -> Result<Identity> {
         let identity_path = self.dir.join(CLIENT_IDENTITY_FILE);
         if identity_path.exists() {

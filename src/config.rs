@@ -93,6 +93,9 @@ pub struct ClientServiceConfig {
     pub token: Option<MaskedString>,
     pub nodelay: Option<bool>,
     pub retry_interval: Option<u64>,
+    #[cfg(feature = "p2p")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2p: Option<crate::p2p::Settings>,
 }
 
 impl ClientServiceConfig {
@@ -325,9 +328,26 @@ impl Config {
             client.default_token.as_ref(),
             std::iter::empty(),
         )?;
+        #[cfg(feature = "p2p")]
+        let mut keys = std::collections::HashSet::new();
         // Validate services
         for (name, s) in &mut client.services {
             s.name = name.clone();
+            #[cfg(feature = "p2p")]
+            if let Some(p2p) = &s.p2p {
+                p2p.validate(
+                    s,
+                    client.transport.transport_type,
+                    client.default_token.as_ref(),
+                )?;
+                if !keys.insert(p2p.key_id()) {
+                    bail!("use a distinct P2P key for every service");
+                }
+                if p2p.visitor() {
+                    s.retry_interval.get_or_insert(client.retry_interval);
+                    continue;
+                }
+            }
             if s.token.is_none() {
                 s.token = client.default_token.clone();
                 if s.token.is_none() {
@@ -455,6 +475,10 @@ impl Config {
             }
         }
         if let Some(client) = config.client.as_mut() {
+            #[cfg(feature = "p2p")]
+            for peer in client.services.values_mut().filter_map(|s| s.p2p.as_mut()) {
+                peer.state_dir = state_dir.join(peer.key_id());
+            }
             if client.transport.transport_type == TransportType::WebsocketNoise {
                 client.transport.runtime = Some(TransportRuntimeConfig {
                     role: TransportRole::Client,
@@ -722,6 +746,40 @@ bind_addr = "127.0.0.1:2334"
             "4"
         );
         Ok(())
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn visitor_requires_a_private_loopback_listener_and_a_distinct_secret() {
+        let key = "ab".repeat(32);
+        let text = format!(
+            r#"
+            [client]
+            remote_addr = "edge.example:9000"
+            [client.services.web]
+            local_addr = "127.0.0.1:9090"
+            [client.services.web.p2p]
+            role = "visitor"
+            secret = "{key}"
+        "#
+        );
+        let config = Config::from_str(&text).unwrap();
+        assert!(!format!("{config:?}").contains(&key));
+        for invalid in [
+            text.replace("127.0.0.1", "0.0.0.0"),
+            text.replace(&key, "short"),
+            text.replace("local_addr", "type = 'udp'\nlocal_addr"),
+            text.replace("visitor", "provider"),
+            text.replace("local_addr", &format!("token = '{key}'\nlocal_addr")),
+            text.replace(
+                "remote_addr",
+                &format!("default_token = '{key}'\nremote_addr"),
+            )
+            .replace("visitor", "provider"),
+            format!("{text}mode = 'plain'"),
+        ] {
+            assert!(Config::from_str(&invalid).is_err());
+        }
     }
 
     #[test]

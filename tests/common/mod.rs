@@ -39,8 +39,7 @@ pub async fn run_rathole_client(
 pub mod tcp {
     use super::*;
 
-    pub async fn echo_server<A: ToSocketAddrs>(addr: A) -> Result<()> {
-        let l = TcpListener::bind(addr).await?;
+    pub async fn echo_server(l: TcpListener) -> Result<()> {
 
         loop {
             let (conn, _addr) = l.accept().await?;
@@ -50,8 +49,7 @@ pub mod tcp {
         }
     }
 
-    pub async fn pingpong_server<A: ToSocketAddrs>(addr: A) -> Result<()> {
-        let l = TcpListener::bind(addr).await?;
+    pub async fn pingpong_server(l: TcpListener) -> Result<()> {
 
         loop {
             let (conn, _addr) = l.accept().await?;

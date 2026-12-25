@@ -4,6 +4,8 @@ mod config_watcher;
 mod constants;
 mod helper;
 mod multi_map;
+#[cfg(feature = "p2p")]
+mod p2p;
 mod protocol;
 mod transport;
 

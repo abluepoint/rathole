@@ -97,6 +97,8 @@ local_addr = "127.0.0.1:22" # 需要被转发的服务的地址
 
 **推荐首先查看 [examples](./examples) 中的配置示例来快速理解配置格式**，如果有不清楚的地方再查阅完整配置格式。
 
+需要在已授权的 TCP 规则上启用点对点访问和加密中继回退时，参见 [P2P 协议与使用](./docs/specs/p2p-noise.zh-CN.md)。
+
 关于如何配置 Noise Protocol 和 TLS 来进行加密传输，参见 [Transport](./docs/transport.md)。需要在 WSS 内继续保护 token、Hello/Auth 和转发内容时，参见 [`websocket-noise` 中文部署指南](./docs/websocket-noise.zh-CN.md)。
 
 下面是完整的配置格式。

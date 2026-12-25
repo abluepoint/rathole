@@ -1,4 +1,4 @@
-FROM rust:1.71.0-bookworm@sha256:f8393f129ebef5e149ddfdad6ec1a3d331f60059e351aaaae46afc55139aff07 AS builder
+FROM rust:1.90.0-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ARG SOURCE_REVISION
 ARG SOURCE_SHA256
 LABEL org.opencontainers.image.title="rathole websocket-noise" \
-      org.opencontainers.image.version="v1.0.2" \
+      org.opencontainers.image.version="v1.1.0" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
       com.abluepoint.source-sha256="${SOURCE_SHA256}"
 WORKDIR /app
